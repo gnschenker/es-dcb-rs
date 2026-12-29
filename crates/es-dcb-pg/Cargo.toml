@@ -1,0 +1,21 @@
+[package]
+name = "es-dcb-pg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "PostgreSQL implementation of Dynamic Consistency Boundary (DCB) event sourcing with single-round-trip PL/pgSQL atomics, append_in_tx, and LISTEN/NOTIFY projections"
+
+[lints]
+workspace = true
+
+[dependencies]
+es-dcb-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
