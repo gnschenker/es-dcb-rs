@@ -7,6 +7,9 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// DDL for `events`, `event_tags`, counters, and indexes.
 pub const SQL_SCHEMA: &str = include_str!("../sql/001_schema.sql");
 
+/// DDL for `projection_checkpoints`. Independent of [`SCHEMA_VERSION`].
+pub const SQL_PROJECTIONS: &str = include_str!("../sql/002_projections.sql");
+
 /// Idempotently creates tables, indexes, and seed counter rows under `BEGIN IMMEDIATE`.
 pub async fn apply_schema(pool: &SqlitePool) -> Result<(), DcbError> {
     let mut tx = pool
@@ -38,6 +41,28 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), DcbError> {
     tx.commit()
         .await
         .map_err(|e| DcbError::Database(format!("COMMIT schema init failed: {e}")))?;
+
+    Ok(())
+}
+
+/// Idempotently creates `projection_checkpoints` under `BEGIN IMMEDIATE`.
+///
+/// Does not read or write `dcb_schema_meta` / [`SCHEMA_VERSION`].
+pub async fn apply_projection_schema(pool: &SqlitePool) -> Result<(), DcbError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| DcbError::Database(format!("BEGIN projection schema init failed: {e}")))?;
+
+    for stmt in schema_statements(SQL_PROJECTIONS) {
+        sqlx::query(stmt).execute(&mut *tx).await.map_err(|e| {
+            DcbError::Database(format!("apply sqlite projection schema failed: {e}"))
+        })?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| DcbError::Database(format!("COMMIT projection schema init failed: {e}")))?;
 
     Ok(())
 }
