@@ -318,3 +318,64 @@ async fn append_in_tx_rejects_inconsistent_cursor_before_savepoint_work() {
     assert!(matches!(err, DcbError::InconsistentCursor { .. }));
     tx.rollback().await.unwrap();
 }
+
+/// Events inserted without the trailing `dcb_counters` update (cancelled
+/// `append_in_tx` whose caller then committed) must not permanently wedge
+/// the store on the next append's `global_position` primary key.
+#[tokio::test]
+async fn leftover_events_without_counter_update_do_not_wedge_store() {
+    let store = fresh_file_store().await;
+    let pool = store.pool();
+    let leftover_tag = es_dcb_conformance::unique_tag("wedge");
+    let after_tag = es_dcb_conformance::unique_tag("after");
+
+    let (next_tx, next_pos): (i64, i64) =
+        sqlx::query_as("SELECT next_tx_id, next_position FROM dcb_counters WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+
+    let leftover_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO events \
+         (global_position, event_id, type, data, metadata, occurred_at, tags, tx_id) \
+         VALUES (?, ?, ?, ?, NULL, ?, ?, ?)",
+    )
+    .bind(next_pos)
+    .bind(leftover_id)
+    .bind("Leftover")
+    .bind("{}")
+    .bind("2026-12-30T00:00:00.000000Z")
+    .bind(serde_json::to_string(&[leftover_tag.as_str()]).unwrap())
+    .bind(next_tx)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO event_tags (tag, global_position, tx_id) VALUES (?, ?, ?)")
+        .bind(&leftover_tag)
+        .bind(next_pos)
+        .bind(next_tx)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let stored = store
+        .append(
+            &[NewEvent::new("AfterCancel", json!({}), [&after_tag])],
+            None,
+        )
+        .await
+        .expect("append after leftover events must not PK-conflict");
+    assert_eq!(stored.len(), 1);
+    assert!(
+        stored[0].global_position > next_pos,
+        "recovered position {} must be after leftover {next_pos}",
+        stored[0].global_position
+    );
+    assert_ne!(stored[0].tx_id, next_tx.to_string());
+
+    let loaded = store.load(&Query::all()).await.unwrap();
+    assert_eq!(loaded.events.len(), 2);
+    assert_eq!(loaded.events[0].event_type, "Leftover");
+    assert_eq!(loaded.events[1].event_type, "AfterCancel");
+}

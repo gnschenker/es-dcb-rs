@@ -241,7 +241,9 @@ impl SqliteEventStore {
     /// [`DcbError::Database`] rather than [`DcbError::LockTimeout`].
     ///
     /// Cancelling this future does not roll the savepoint back; drop or roll
-    /// back the caller transaction before committing.
+    /// back the caller transaction before committing. If the caller still
+    /// commits leftover inserts, the next append recovers ids from stored
+    /// events instead of colliding on `global_position`.
     pub async fn append_in_tx(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
@@ -403,11 +405,28 @@ async fn append_body(
         });
     }
 
-    let (tx_id, mut pos): (i64, i64) =
-        sqlx::query_as("SELECT next_tx_id, next_position FROM dcb_counters WHERE id = 1")
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(map_sqlite_error)?;
+    // Take the greater of the counter row and 1+max(stored events) so a
+    // cancelled append_in_tx whose caller then commits cannot PK-wedge the
+    // store. Reserve the new range *before* inserting so a cancel between
+    // reserve and insert only leaves unused ids, not occupied PKs.
+    let (tx_id, mut pos): (i64, i64) = sqlx::query_as(
+        "SELECT \
+            MAX(c.next_tx_id, COALESCE((SELECT MAX(tx_id) FROM events), 2) + 1), \
+            MAX(c.next_position, COALESCE((SELECT MAX(global_position) FROM events), 0) + 1) \
+         FROM dcb_counters c WHERE c.id = 1",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sqlite_error)?;
+
+    let batch_len = i64::try_from(events.len())
+        .map_err(|_| DcbError::Database("event batch is larger than SQLite INTEGER".into()))?;
+    sqlx::query("UPDATE dcb_counters SET next_tx_id = ?, next_position = ? WHERE id = 1")
+        .bind(tx_id + 1)
+        .bind(pos + batch_len)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlite_error)?;
 
     let occurred_at = truncate_to_micros(Utc::now());
     let mut stored = Vec::with_capacity(events.len());
@@ -467,13 +486,6 @@ async fn append_body(
         });
         pos += 1;
     }
-
-    sqlx::query("UPDATE dcb_counters SET next_tx_id = ?, next_position = ? WHERE id = 1")
-        .bind(tx_id + 1)
-        .bind(pos)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_sqlite_error)?;
 
     Ok(stored)
 }
