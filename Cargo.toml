@@ -4,6 +4,7 @@ members = [
     "crates/es-dcb-core",
     "crates/es-dcb-pg",
     "crates/es-dcb-conformance",
+    "crates/es-dcb-sqlite",
 ]
 
 [workspace.package]
