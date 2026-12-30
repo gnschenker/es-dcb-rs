@@ -150,6 +150,79 @@ impl SqliteEventStore {
         })?;
         self.load(query).await
     }
+
+    /// Starts a caller-owned write transaction with `BEGIN IMMEDIATE`.
+    ///
+    /// Use this before [`Self::append_in_tx`]. A deferred `BEGIN` that reads first
+    /// and later upgrades to a write can fail immediately with `SQLITE_BUSY` /
+    /// `SQLITE_BUSY_SNAPSHOT` without waiting for `busy_timeout`.
+    ///
+    /// The write lock is held until this transaction commits or rolls back, so
+    /// every other writer (unrelated tags, projections, schema) waits.
+    pub async fn begin_immediate(&self) -> Result<Transaction<'_, Sqlite>, DcbError> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_sqlite_error)
+    }
+
+    /// Appends events inside a **caller-owned** SQLite transaction (GDPR vaults, outboxes).
+    ///
+    /// The side table must live in the **same SQLite file**. Start the transaction
+    /// with [`Self::begin_immediate`].
+    ///
+    /// Unlike Postgres, a DCB error does **not** abort the outer transaction: work
+    /// is wrapped in `SAVEPOINT dcb_append`, so a conflict or validation failure
+    /// rolls back only the event insert. The caller's earlier statements remain.
+    /// Roll back the outer transaction to discard them.
+    ///
+    /// Two `append_in_tx` calls in one outer transaction get **distinct** synthetic
+    /// tx ids (Postgres would reuse `pg_current_xact_id()`).
+    ///
+    /// On the in-memory store (`max_connections = 1`), do not call other store
+    /// methods while this transaction is open: they cannot acquire the only
+    /// connection and wait until the pool acquire timeout, which maps to
+    /// [`DcbError::Database`] rather than [`DcbError::LockTimeout`].
+    ///
+    /// Cancelling this future does not roll the savepoint back; drop or roll
+    /// back the caller transaction before committing.
+    pub async fn append_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        events: &[NewEvent],
+        condition: Option<&AppendCondition>,
+    ) -> Result<Vec<StoredEvent>, DcbError> {
+        validate_append(events, condition)?;
+        sqlx::query("SAVEPOINT dcb_append")
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlite_error)?;
+        match append_body(tx, events, condition).await {
+            Ok(stored) => {
+                sqlx::query("RELEASE SAVEPOINT dcb_append")
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(map_sqlite_error)?;
+                Ok(stored)
+            }
+            Err(err) => {
+                // ROLLBACK TO leaves the savepoint on the stack; RELEASE so the
+                // name can be reused by a later append_in_tx on this connection.
+                if let Err(rb) = sqlx::query("ROLLBACK TO SAVEPOINT dcb_append")
+                    .execute(&mut **tx)
+                    .await
+                {
+                    return Err(DcbError::Database(format!(
+                        "append_in_tx failed ({err}); savepoint rollback also failed: {rb}"
+                    )));
+                }
+                let _ = sqlx::query("RELEASE SAVEPOINT dcb_append")
+                    .execute(&mut **tx)
+                    .await;
+                Err(err)
+            }
+        }
+    }
 }
 
 impl DcbStore for SqliteEventStore {
@@ -193,121 +266,23 @@ impl DcbStore for SqliteEventStore {
         events: &[NewEvent],
         condition: Option<&AppendCondition>,
     ) -> Result<Vec<StoredEvent>, DcbError> {
-        if events.is_empty() {
-            return Err(DcbError::EmptyBatch);
-        }
-        for ev in events {
-            ev.validate()?;
-            reject_oversize_event_type(&ev.event_type)?;
-        }
-        if let Some(cond) = condition {
-            cond.fail_if_events_match.validate()?;
-            if let Some(after) = &cond.after {
-                if !after.is_consistent() {
-                    return Err(DcbError::InconsistentCursor {
-                        cursor: after.clone(),
-                    });
-                }
-                parse_cursor_tx_id(&after.tx_id)?;
-            }
-        }
+        validate_append(events, condition)?;
 
         // BEGIN IMMEDIATE takes the write lock before the condition check so a
         // concurrent append cannot commit between EXISTS and INSERT. Conflict
         // check runs first so failed appends do not consume tx ids. SQLITE_BUSY
         // while waiting for the lock maps to LockTimeout via map_sqlite_error.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(map_sqlite_error)?;
-
-        if let Some(cond) = condition
-            && let Some(actual) = conflict_actual(&mut tx, cond).await?
-        {
-            tx.rollback().await.map_err(map_sqlite_error)?;
-            return Err(DcbError::Concurrency {
-                expected: cond.after.clone().unwrap_or_else(StreamCursor::origin),
-                actual,
-            });
-        }
-
-        let (tx_id, mut pos): (i64, i64) =
-            sqlx::query_as("SELECT next_tx_id, next_position FROM dcb_counters WHERE id = 1")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(map_sqlite_error)?;
-
-        let occurred_at = truncate_to_micros(Utc::now());
-        let mut stored = Vec::with_capacity(events.len());
-
-        for ev in events {
-            let dedup_tags: Vec<String> = ev
-                .tags
-                .iter()
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let event_id = Uuid::new_v4();
-            let data_text = serde_json::to_string(&ev.data)?;
-            let metadata_text = match &ev.metadata {
-                Some(v) => Some(serde_json::to_string(v)?),
-                None => None,
-            };
-            let tags_json = serde_json::to_string(&dedup_tags)?;
-
-            sqlx::query(
-                "INSERT INTO events \
-                 (global_position, event_id, type, data, metadata, occurred_at, tags, tx_id) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(pos)
-            .bind(event_id)
-            .bind(&ev.event_type)
-            .bind(&data_text)
-            .bind(metadata_text.as_deref())
-            .bind(occurred_at)
-            .bind(&tags_json)
-            .bind(tx_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlite_error)?;
-
-            for tag in &dedup_tags {
-                sqlx::query(
-                    "INSERT INTO event_tags (tag, global_position, tx_id) VALUES (?, ?, ?)",
-                )
-                .bind(tag)
-                .bind(pos)
-                .bind(tx_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlite_error)?;
+        let mut tx = self.begin_immediate().await?;
+        match append_body(&mut tx, events, condition).await {
+            Ok(stored) => {
+                tx.commit().await.map_err(map_sqlite_error)?;
+                Ok(stored)
             }
-
-            stored.push(StoredEvent {
-                global_position: pos,
-                event_id,
-                event_type: ev.event_type.clone(),
-                data: ev.data.clone(),
-                metadata: ev.metadata.clone(),
-                occurred_at,
-                tags: dedup_tags,
-                tx_id: tx_id.to_string(),
-            });
-            pos += 1;
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
         }
-
-        sqlx::query("UPDATE dcb_counters SET next_tx_id = ?, next_position = ? WHERE id = 1")
-            .bind(tx_id + 1)
-            .bind(pos)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlite_error)?;
-
-        tx.commit().await.map_err(map_sqlite_error)?;
-        Ok(stored)
     }
 
     async fn read_batch(
@@ -328,6 +303,120 @@ impl DcbStore for SqliteEventStore {
         tx.commit().await.map_err(map_sqlite_error)?;
         Ok(events)
     }
+}
+
+fn validate_append(
+    events: &[NewEvent],
+    condition: Option<&AppendCondition>,
+) -> Result<(), DcbError> {
+    if events.is_empty() {
+        return Err(DcbError::EmptyBatch);
+    }
+    for ev in events {
+        ev.validate()?;
+        reject_oversize_event_type(&ev.event_type)?;
+    }
+    if let Some(cond) = condition {
+        cond.fail_if_events_match.validate()?;
+        if let Some(after) = &cond.after {
+            if !after.is_consistent() {
+                return Err(DcbError::InconsistentCursor {
+                    cursor: after.clone(),
+                });
+            }
+            parse_cursor_tx_id(&after.tx_id)?;
+        }
+    }
+    Ok(())
+}
+
+async fn append_body(
+    tx: &mut Transaction<'_, Sqlite>,
+    events: &[NewEvent],
+    condition: Option<&AppendCondition>,
+) -> Result<Vec<StoredEvent>, DcbError> {
+    if let Some(cond) = condition
+        && let Some(actual) = conflict_actual(tx, cond).await?
+    {
+        return Err(DcbError::Concurrency {
+            expected: cond.after.clone().unwrap_or_else(StreamCursor::origin),
+            actual,
+        });
+    }
+
+    let (tx_id, mut pos): (i64, i64) =
+        sqlx::query_as("SELECT next_tx_id, next_position FROM dcb_counters WHERE id = 1")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_sqlite_error)?;
+
+    let occurred_at = truncate_to_micros(Utc::now());
+    let mut stored = Vec::with_capacity(events.len());
+
+    for ev in events {
+        let dedup_tags: Vec<String> = ev
+            .tags
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let event_id = Uuid::new_v4();
+        let data_text = serde_json::to_string(&ev.data)?;
+        let metadata_text = match &ev.metadata {
+            Some(v) => Some(serde_json::to_string(v)?),
+            None => None,
+        };
+        let tags_json = serde_json::to_string(&dedup_tags)?;
+
+        sqlx::query(
+            "INSERT INTO events \
+             (global_position, event_id, type, data, metadata, occurred_at, tags, tx_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(pos)
+        .bind(event_id)
+        .bind(&ev.event_type)
+        .bind(&data_text)
+        .bind(metadata_text.as_deref())
+        .bind(occurred_at)
+        .bind(&tags_json)
+        .bind(tx_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlite_error)?;
+
+        for tag in &dedup_tags {
+            sqlx::query("INSERT INTO event_tags (tag, global_position, tx_id) VALUES (?, ?, ?)")
+                .bind(tag)
+                .bind(pos)
+                .bind(tx_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlite_error)?;
+        }
+
+        stored.push(StoredEvent {
+            global_position: pos,
+            event_id,
+            event_type: ev.event_type.clone(),
+            data: ev.data.clone(),
+            metadata: ev.metadata.clone(),
+            occurred_at,
+            tags: dedup_tags,
+            tx_id: tx_id.to_string(),
+        });
+        pos += 1;
+    }
+
+    sqlx::query("UPDATE dcb_counters SET next_tx_id = ?, next_position = ? WHERE id = 1")
+        .bind(tx_id + 1)
+        .bind(pos)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlite_error)?;
+
+    Ok(stored)
 }
 
 async fn conflict_actual(

@@ -21,3 +21,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 es-dcb-conformance = { path = "../es-dcb-conformance" }
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["sqlite"] }
+tokio.workspace = true
+uuid.workspace = true
