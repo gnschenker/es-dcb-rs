@@ -11,7 +11,9 @@ use sqlx::sqlite::{
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 const EVENT_COLUMNS: &str =
@@ -48,9 +50,22 @@ impl Default for SqliteEventStoreConfig {
 /// and insert, so there is no check-then-act race. Positions and synthetic tx ids
 /// are allocated inside that transaction. Unconditional appends also use
 /// `BEGIN IMMEDIATE` so counter updates cannot interleave.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SqliteEventStore {
     pool: SqlitePool,
+    event_notify: Arc<Notify>,
+    in_memory: bool,
+    /// Pool max size. `0` means unknown (caller-owned pool via [`Self::new`]).
+    max_connections: u32,
+}
+
+impl std::fmt::Debug for SqliteEventStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteEventStore")
+            .field("in_memory", &self.in_memory)
+            .field("max_connections", &self.max_connections)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SqliteEventStore {
@@ -62,7 +77,12 @@ impl SqliteEventStore {
     /// mutate caller-owned connections.
     #[must_use]
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            event_notify: Arc::new(Notify::new()),
+            in_memory: false,
+            max_connections: 0,
+        }
     }
 
     /// Opens (or creates) a file database with WAL, `synchronous=FULL`, and busy_timeout.
@@ -109,7 +129,12 @@ impl SqliteEventStore {
             .connect_with(opts)
             .await
             .map_err(|e| DcbError::Database(e.to_string()))?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            event_notify: Arc::new(Notify::new()),
+            in_memory: true,
+            max_connections: 1,
+        })
     }
 
     async fn pool_from_options(
@@ -122,7 +147,12 @@ impl SqliteEventStore {
             .connect_with(opts)
             .await
             .map_err(|e| DcbError::Database(e.to_string()))?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            event_notify: Arc::new(Notify::new()),
+            in_memory: false,
+            max_connections: config.max_connections.max(1),
+        })
     }
 
     /// Returns a reference to the underlying SQLite connection pool.
@@ -131,12 +161,38 @@ impl SqliteEventStore {
         &self.pool
     }
 
+    /// In-process wake-up used by [`crate::ProjectionManager`] after a standalone append commits.
+    #[must_use]
+    pub fn event_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.event_notify)
+    }
+
+    /// `true` for [`Self::in_memory`]: the pool has a single connection and must not
+    /// hold it in a background poller.
+    #[must_use]
+    pub fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
+    /// Whether a dedicated `PRAGMA data_version` poller may hold one pool connection.
+    ///
+    /// False for in-memory, `max_connections == 1`, and caller-owned pools (`new`).
+    #[must_use]
+    pub fn allows_data_version_poller(&self) -> bool {
+        !self.in_memory && self.max_connections > 1
+    }
+
     /// Idempotently creates tables, indexes, and seed counter rows.
     ///
     /// File databases must already be in WAL mode (`connect` sets this).
     /// In-memory databases report `memory`, which is accepted.
     pub async fn initialize_schema(&self) -> Result<(), DcbError> {
         apply_schema(&self.pool).await
+    }
+
+    /// Idempotently creates `projection_checkpoints`. Does not change the events schema version.
+    pub async fn initialize_projection_schema(&self) -> Result<(), DcbError> {
+        crate::schema::apply_projection_schema(&self.pool).await
     }
 
     /// Rejects non-u64 `min_tx_id`, then loads. Committed SQLite events are already visible.
@@ -276,6 +332,9 @@ impl DcbStore for SqliteEventStore {
         match append_body(&mut tx, events, condition).await {
             Ok(stored) => {
                 tx.commit().await.map_err(map_sqlite_error)?;
+                // Only after the caller-owned commit of a standalone append.
+                // `append_in_tx` does not notify; the manager polls for those.
+                self.event_notify.notify_waiters();
                 Ok(stored)
             }
             Err(err) => {
