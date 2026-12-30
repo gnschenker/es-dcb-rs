@@ -1,16 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use es_dcb_pg::{
-    AppendCondition, BoxFuture, CommandRetryConfig, DcbError, DcbStore, NewEvent,
-    PostgresEventStore, Projection, ProjectionConfig, ProjectionManager, Query, QueryItem,
-    StoredEvent, StreamCursor, StreamOptions, execute_command,
+    AppendCondition, BoxFuture, DcbError, DcbStore, NewEvent, PostgresEventStore, Projection,
+    ProjectionConfig, ProjectionManager, Query, QueryItem, StoredEvent, StreamCursor,
+    StreamOptions,
 };
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Barrier;
 
 fn test_db_url() -> String {
     std::env::var("TEST_DATABASE_URL")
@@ -41,128 +39,24 @@ fn unique_tag(prefix: &str) -> String {
 async fn schema_initialization_is_idempotent_and_basic_load_append_works() {
     let store = fresh_store().await;
     store.initialize_schema().await.unwrap();
-
-    let tag = unique_tag("order");
-    let q = Query::types_and_tags(["OrderCreated", "OrderShipped"], [&tag]);
-
-    let empty = store.load(&q).await.unwrap();
-    assert!(empty.events.is_empty());
-    assert_eq!(empty.position.tx_id, "0");
-    assert_eq!(empty.position.global_position, 0);
-    assert!(empty.position.read_xmin.is_some());
-
-    let e1 = NewEvent::new("OrderCreated", json!({"amount": 42}), [&tag, &tag])
-        .with_metadata(json!({"actor": "agent-1"}));
-    let e2 = NewEvent::new("OrderShipped", json!({"carrier": "dhl"}), [&tag]);
-
-    let appended = store
-        .append(
-            &[e1, e2],
-            Some(&AppendCondition::after(q.clone(), empty.position)),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(appended.len(), 2);
-    assert!(appended[0].global_position < appended[1].global_position);
-    assert_eq!(appended[0].tags, vec![tag.clone()]); // deduplicated
-    assert_eq!(appended[0].metadata, Some(json!({"actor": "agent-1"})));
-    assert_eq!(appended[1].metadata, None);
-
-    let loaded = store.load(&q).await.unwrap();
-    assert_eq!(loaded.events.len(), 2);
-    assert_eq!(loaded.events[0].event_type, "OrderCreated");
-    assert_eq!(loaded.events[1].event_type, "OrderShipped");
-    assert_eq!(loaded.position.global_position, appended[1].global_position);
+    es_dcb_conformance::schema_initialization_is_idempotent_and_basic_load_append_works(&store)
+        .await;
 }
 
 #[tokio::test]
 async fn validation_rejects_empty_batch_empty_query_invalid_tag_and_inconsistent_cursor() {
-    let store = fresh_store().await;
-
-    assert!(matches!(
-        store.append(&[], None).await,
-        Err(DcbError::EmptyBatch)
-    ));
-    assert!(matches!(
-        store.load(&Query::new(vec![])).await,
-        Err(DcbError::EmptyQuery)
-    ));
-    assert!(matches!(
-        store
-            .append(&[NewEvent::new("X", json!({}), [""])], None)
-            .await,
-        Err(DcbError::InvalidTag(_))
-    ));
-
-    let bad_cursor = StreamCursor {
-        tx_id: "100".into(),
-        global_position: 5,
-        read_xmin: Some("100".into()),
-    };
-    let cond = AppendCondition::after(Query::tags([unique_tag("bad")]), bad_cursor);
-    assert!(matches!(
-        store
-            .append(&[NewEvent::new("X", json!({}), ["k:1"])], Some(&cond))
-            .await,
-        Err(DcbError::InconsistentCursor { .. })
-    ));
+    es_dcb_conformance::validation_rejects_empty_batch_empty_query_invalid_tag_and_inconsistent_cursor(
+        &fresh_store().await,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn high_contention_eight_way_race_has_exact_single_winner_per_round() {
-    let store = Arc::new(fresh_store().await);
-    let tag = unique_tag("race");
-    let q = Query::types_and_tags(["SeatBooked"], [&tag]);
-
-    let mut total_wins = 0usize;
-    let mut total_conflicts = 0usize;
-
-    for round in 0..5 {
-        let loaded = store.load(&q).await.unwrap();
-        let barrier = Arc::new(Barrier::new(8));
-        let mut handles = Vec::new();
-
-        for writer in 0..8 {
-            let store = Arc::clone(&store);
-            let q = q.clone();
-            let pos = loaded.position.clone();
-            let tag = tag.clone();
-            let barrier = Arc::clone(&barrier);
-
-            handles.push(tokio::spawn(async move {
-                barrier.wait().await;
-                let ev = NewEvent::new(
-                    "SeatBooked",
-                    json!({"round": round, "writer": writer}),
-                    [tag],
-                );
-                store
-                    .append(&[ev], Some(&AppendCondition::after(q, pos)))
-                    .await
-            }));
-        }
-
-        let mut round_wins = 0usize;
-        for h in handles {
-            match h.await.unwrap() {
-                Ok(_) => {
-                    round_wins += 1;
-                    total_wins += 1;
-                }
-                Err(DcbError::Concurrency { actual, .. }) => {
-                    assert!(actual.global_position > 0);
-                    total_conflicts += 1;
-                }
-                Err(other) => panic!("unexpected error in race: {other}"),
-            }
-        }
-        assert_eq!(round_wins, 1, "exactly one winner per 8-way round");
-    }
-
-    assert_eq!(total_wins, 5);
-    assert_eq!(total_conflicts, 35);
-    assert_eq!(store.load(&q).await.unwrap().events.len(), 5);
+    es_dcb_conformance::high_contention_eight_way_race_has_exact_single_winner_per_round(
+        fresh_store().await,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -331,52 +225,8 @@ async fn load_after_min_tx_waits_for_own_write_visibility() {
 
 #[tokio::test]
 async fn execute_command_retries_and_succeeds_under_contention() {
-    let store = Arc::new(fresh_store().await);
-    let tag = unique_tag("cmd");
-    let q = Query::tags([&tag]);
-
-    let mut handles = Vec::new();
-    for i in 0..4 {
-        let store = Arc::clone(&store);
-        let q = q.clone();
-        let tag = tag.clone();
-        handles.push(tokio::spawn(async move {
-            execute_command(
-                store.as_ref(),
-                &q,
-                || 0usize,
-                |n, _| n + 1,
-                |&count| -> Result<Vec<NewEvent>, &'static str> {
-                    Ok(vec![NewEvent::new(
-                        "Step",
-                        json!({"by": i, "seq": count + 1}),
-                        [tag.clone()],
-                    )])
-                },
-                CommandRetryConfig {
-                    max_attempts: 8,
-                    base_backoff: Duration::from_millis(5),
-                },
-            )
-            .await
-        }));
-    }
-
-    let mut max_tx = 0u64;
-    for h in handles {
-        let stored = h.await.unwrap().expect("all 4 commands eventually succeed");
-        let tx = stored[0].tx_id.parse::<u64>().unwrap();
-        max_tx = max_tx.max(tx);
-    }
-    assert_eq!(
-        store
-            .load_after_min_tx(&q, &max_tx.to_string())
-            .await
-            .unwrap()
-            .events
-            .len(),
-        4
-    );
+    es_dcb_conformance::execute_command_retries_and_succeeds_under_contention(fresh_store().await)
+        .await;
 }
 
 struct CounterProjection {
