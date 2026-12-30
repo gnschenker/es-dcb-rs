@@ -4,6 +4,11 @@
 //! [`InMemoryEventStore`]), WAL + `BEGIN IMMEDIATE` writes, and a JSON tag array
 //! plus indexed `event_tags` table. `load_after_min_tx` is a normal load after
 //! rejecting non-u64 input: SQLite has no MVCC snapshot lag.
+//!
+//! [`SqliteEventStore::append_in_tx`] participates in a caller-owned transaction
+//! (start it with [`SqliteEventStore::begin_immediate`]). A DCB failure rolls
+//! back to a savepoint and **leaves the caller's earlier writes in place**;
+//! the caller must roll back to discard side-table rows.
 
 mod schema;
 mod store;
