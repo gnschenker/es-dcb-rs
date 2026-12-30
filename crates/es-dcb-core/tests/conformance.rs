@@ -32,3 +32,14 @@ async fn execute_command_retries_and_succeeds_under_contention() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn read_batch_pages_events_in_commit_order() {
+    es_dcb_conformance::read_batch_pages_events_in_commit_order(&InMemoryEventStore::new()).await;
+}
+
+#[tokio::test]
+async fn query_matches_or_items_and_all_required_tags() {
+    es_dcb_conformance::query_matches_or_items_and_all_required_tags(&InMemoryEventStore::new())
+        .await;
+}

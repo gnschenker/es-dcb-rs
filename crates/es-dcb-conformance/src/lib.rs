@@ -13,8 +13,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use es_dcb_core::{
-    AppendCondition, CommandRetryConfig, DcbError, DcbStore, NewEvent, Query, StreamCursor,
-    execute_command,
+    AppendCondition, CommandRetryConfig, DcbError, DcbStore, NewEvent, Query, QueryItem,
+    StreamCursor, StreamOptions, execute_command,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -212,4 +212,81 @@ where
             .len(),
         4
     );
+}
+
+/// Keyset `read_batch` returns events in commit order across pages.
+pub async fn read_batch_pages_events_in_commit_order<S>(store: &S)
+where
+    S: DcbStore,
+{
+    let tag = unique_tag("page");
+    let events: Vec<NewEvent> = (0..5)
+        .map(|i| NewEvent::new("Tick", json!({"i": i}), [&tag]))
+        .collect();
+    let stored = store.append(&events, None).await.unwrap();
+    assert_eq!(stored.len(), 5);
+
+    let q = Query::tags([&tag]);
+    let mut cursor = StreamCursor::origin();
+    let mut streamed = Vec::new();
+    loop {
+        let batch = store
+            .read_batch(
+                &q,
+                &StreamOptions {
+                    after_cursor: cursor,
+                    batch_size: 2,
+                },
+            )
+            .await
+            .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        assert!(batch.len() <= 2);
+        cursor = batch.last().unwrap().cursor();
+        streamed.extend(batch);
+    }
+    assert_eq!(streamed.len(), 5);
+    for (i, ev) in streamed.iter().enumerate() {
+        assert_eq!(ev.event_id, stored[i].event_id);
+        assert_eq!(ev.data["i"], i);
+    }
+}
+
+/// Query items are OR-ed; tags within an item are AND-ed.
+pub async fn query_matches_or_items_and_all_required_tags<S>(store: &S)
+where
+    S: DcbStore,
+{
+    let order = unique_tag("order");
+    let tenant = unique_tag("tenant");
+    let other = unique_tag("other");
+
+    store
+        .append(
+            &[
+                NewEvent::new("OrderCreated", json!({}), [&order, &tenant]),
+                NewEvent::new("OrderShipped", json!({}), [&order]),
+                NewEvent::new("GlobalReset", json!({}), [&other]),
+                NewEvent::new("Ignored", json!({}), [&tenant]),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let and_loaded = store.load(&Query::tags([&order, &tenant])).await.unwrap();
+    assert_eq!(and_loaded.events.len(), 1);
+    assert_eq!(and_loaded.events[0].event_type, "OrderCreated");
+
+    // Type-only items would match leftover rows on a shared Postgres database;
+    // keep the GlobalReset arm scoped to this run's unique tag.
+    let or_q = Query::types_and_tags(["OrderCreated"], [&order]).or(QueryItem::all()
+        .with_types(["GlobalReset"])
+        .with_tags([&other]));
+    let or_loaded = store.load(&or_q).await.unwrap();
+    assert_eq!(or_loaded.events.len(), 2);
+    assert_eq!(or_loaded.events[0].event_type, "OrderCreated");
+    assert_eq!(or_loaded.events[1].event_type, "GlobalReset");
 }
