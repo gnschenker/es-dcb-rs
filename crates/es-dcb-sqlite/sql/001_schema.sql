@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS dcb_counters (
 CREATE TABLE IF NOT EXISTS events (
     global_position INTEGER PRIMARY KEY,
     event_id        BLOB    NOT NULL UNIQUE,
-    type            TEXT    NOT NULL,
+    type            TEXT    NOT NULL CHECK (length(type) <= 255),
     data            TEXT    NOT NULL CHECK (json_valid(data)),
     metadata        TEXT    CHECK (metadata IS NULL OR json_valid(metadata)),
     occurred_at     TEXT    NOT NULL,

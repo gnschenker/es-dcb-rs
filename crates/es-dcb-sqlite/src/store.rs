@@ -17,6 +17,9 @@ use uuid::Uuid;
 const EVENT_COLUMNS: &str =
     "e.global_position, e.event_id, e.type, e.data, e.metadata, e.occurred_at, e.tags, e.tx_id";
 
+/// Matches PostgreSQL `VARCHAR(255)` on `events.type`.
+const MAX_EVENT_TYPE_CHARS: usize = 255;
+
 /// Runtime configuration for [`SqliteEventStore`] convenience constructors.
 ///
 /// [`SqliteEventStore::new`] does not mutate a caller-owned pool (busy_timeout is
@@ -84,10 +87,10 @@ impl SqliteEventStore {
 
     /// In-memory database on a **single connection**.
     ///
-    /// A plain `:memory:` URI is a different database per connection, and SQLite
-    /// shared-cache deadlocks under concurrent writers (`database is deadlocked`).
-    /// One connection is the assessment's other allowed in-memory mode and keeps
-    /// all tasks on the same database without shared-cache table locks.
+    /// A plain `:memory:` URI is a different database per connection. This
+    /// constructor uses one pool connection and disables idle / max-lifetime
+    /// recycling so sqlx cannot close the only connection (which would destroy
+    /// the database).
     pub async fn in_memory() -> Result<Self, DcbError> {
         Self::in_memory_with_config(SqliteEventStoreConfig::default()).await
     }
@@ -101,6 +104,8 @@ impl SqliteEventStore {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .min_connections(1)
+            .max_lifetime(None)
+            .idle_timeout(None)
             .connect_with(opts)
             .await
             .map_err(|e| DcbError::Database(e.to_string()))?;
@@ -127,6 +132,9 @@ impl SqliteEventStore {
     }
 
     /// Idempotently creates tables, indexes, and seed counter rows.
+    ///
+    /// File databases must already be in WAL mode (`connect` sets this).
+    /// In-memory databases report `memory`, which is accepted.
     pub async fn initialize_schema(&self) -> Result<(), DcbError> {
         apply_schema(&self.pool).await
     }
@@ -190,15 +198,17 @@ impl DcbStore for SqliteEventStore {
         }
         for ev in events {
             ev.validate()?;
+            reject_oversize_event_type(&ev.event_type)?;
         }
         if let Some(cond) = condition {
             cond.fail_if_events_match.validate()?;
-            if let Some(ref after) = cond.after
-                && !after.is_consistent()
-            {
-                return Err(DcbError::InconsistentCursor {
-                    cursor: after.clone(),
-                });
+            if let Some(after) = &cond.after {
+                if !after.is_consistent() {
+                    return Err(DcbError::InconsistentCursor {
+                        cursor: after.clone(),
+                    });
+                }
+                parse_cursor_tx_id(&after.tx_id)?;
             }
         }
 
@@ -306,6 +316,7 @@ impl DcbStore for SqliteEventStore {
         options: &StreamOptions,
     ) -> Result<Vec<StoredEvent>, DcbError> {
         query.validate()?;
+        parse_cursor_tx_id(&options.after_cursor.tx_id)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlite_error)?;
         let events = fetch_events(
             &mut tx,
@@ -327,7 +338,7 @@ async fn conflict_actual(
     push_match_predicate(&mut qb, &cond.fail_if_events_match)?;
     if let Some(after) = &cond.after {
         qb.push(" AND (e.tx_id, e.global_position) > (");
-        qb.push_bind(parse_tx_id(&after.tx_id));
+        qb.push_bind(parse_cursor_tx_id(&after.tx_id)?);
         qb.push(", ");
         qb.push_bind(after.global_position);
         qb.push(")");
@@ -371,7 +382,7 @@ async fn fetch_events(
     push_match_predicate(&mut qb, query)?;
     if let Some(after) = after {
         qb.push(" AND (e.tx_id, e.global_position) > (");
-        qb.push_bind(parse_tx_id(&after.tx_id));
+        qb.push_bind(parse_cursor_tx_id(&after.tx_id)?);
         qb.push(", ");
         qb.push_bind(after.global_position);
         qb.push(")");
@@ -463,8 +474,28 @@ fn decode_stored_event(row: &SqliteRow) -> Result<StoredEvent, DcbError> {
     })
 }
 
-fn parse_tx_id(s: &str) -> i64 {
-    s.parse().unwrap_or(0)
+fn reject_oversize_event_type(event_type: &str) -> Result<(), DcbError> {
+    if event_type.chars().count() > MAX_EVENT_TYPE_CHARS {
+        return Err(DcbError::InvalidTag(format!(
+            "event type must be at most {MAX_EVENT_TYPE_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Parse a cursor `tx_id` as PostgreSQL `xid8` would (unsigned 64-bit).
+/// Values that do not fit SQLite `INTEGER` are rejected rather than wrapping.
+fn parse_cursor_tx_id(s: &str) -> Result<i64, DcbError> {
+    let n = s.parse::<u64>().map_err(|_| {
+        DcbError::Database(format!(
+            "invalid cursor tx_id '{s}': expected unsigned 64-bit integer"
+        ))
+    })?;
+    i64::try_from(n).map_err(|_| {
+        DcbError::Database(format!(
+            "invalid cursor tx_id '{s}': exceeds SQLite INTEGER range"
+        ))
+    })
 }
 
 fn truncate_to_micros(dt: DateTime<Utc>) -> DateTime<Utc> {

@@ -33,11 +33,28 @@ pub async fn apply_schema(pool: &SqlitePool) -> Result<(), DcbError> {
         )));
     }
 
+    verify_journal_mode(&mut tx).await?;
+
     tx.commit()
         .await
         .map_err(|e| DcbError::Database(format!("COMMIT schema init failed: {e}")))?;
 
     Ok(())
+}
+
+/// File databases must use WAL. In-memory databases report `memory`.
+async fn verify_journal_mode(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<(), DcbError> {
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| DcbError::Database(format!("PRAGMA journal_mode failed: {e}")))?;
+    match mode.to_ascii_lowercase().as_str() {
+        "wal" | "memory" => Ok(()),
+        other => Err(DcbError::Database(format!(
+            "file databases require WAL journal mode (got {other}); \
+             use SqliteEventStore::connect or configure the pool with journal_mode=WAL"
+        ))),
+    }
 }
 
 fn schema_statements(sql: &str) -> impl Iterator<Item = &str> {
